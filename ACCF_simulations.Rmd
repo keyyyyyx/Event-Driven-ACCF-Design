@@ -1,0 +1,221 @@
+---
+title: "Simulation studies: event-driven active-controlled trials with a counterfactual placebo"
+output:
+  html_document:
+    toc: true
+    code_folding: hide
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+library(ggplot2)
+source("accf_methods.R")
+source("accf_simulation.R")
+
+n_rep <- 50000  # replicates per design (50,000 in the manuscript)
+rerun <- FALSE  # FALSE: use the saved results in results/ when they exist
+
+dir.create("results", showWarnings = FALSE)
+dir.create("figures", showWarnings = FALSE)
+
+# Load the saved results for this number of replicates, or simulate and save.
+run_or_load <- function(name, run) {
+  file <- file.path("results", sprintf("%s_nrep%d.rds", name, n_rep))
+  if (!rerun && file.exists(file)) return(readRDS(file))
+  res <- run(n_rep)
+  saveRDS(res, file)
+  res
+}
+
+alpha <- 0.025
+counts <- function(DE, DA) sprintf("%.0f:%.0f", round(DE), round(DA))
+fixed <- function(x, digits) formatC(x, format = "f", digits = digits)
+
+results_table <- function(s) {
+  data.frame(Power = ifelse(duplicated(s$power), "", s$power),
+             Nevent = fixed(s$Nevent, 0),
+             "Null PY" = fixed(s$null_PY, 0),
+             "Alt PY" = fixed(s$alt_PY, 0),
+             "Null DE:DA" = counts(s$null_DE, s$null_DA),
+             "Alt DE:DA" = counts(s$alt_DE, s$alt_DA),
+             "Empirical type I" = formatC(s$type1, format = "fg", digits = 2, flag = "#"),
+             "Empirical power" = fixed(s$emp_power, 3), check.names = FALSE)
+}
+```
+
+Each replicate draws the external placebo count $N_P$, calculates the required number of events and the enrollment size with `accf_design()` using $1/N_P$ for $\sigma_P^2/\lambda_P^2$, simulates one trial at the null boundary and one under the design alternative, and analyzes both with `accf_test()`. Results are based on `r format(n_rep, big.mark = ",")` replicates per design; with `rerun <- FALSE` they are read from `results/`.
+
+# Scenario I (Section 3.1)
+
+Moderately efficacious active control: $\lambda_P = 0.03$, $\lambda_P/\lambda_A = 2.2$, $\delta^* = \log(0.75)$, external placebo trial of 2,000 person-years.
+
+```{r scenario-I}
+res_I <- run_or_load("scenario_I", run_scenario_I)
+s_I <- res_I$summary
+knitr::kable(results_table(s_I), align = "c")
+```
+
+Average enrollment: `r fixed(s_I$Nenroll[1], 1)` (80% power) and `r fixed(s_I$Nenroll[2], 1)` (90% power). Range of the required number of events over replicates: `r s_I$Nevent_min[1]` to `r s_I$Nevent_max[1]` (80% power) and `r s_I$Nevent_min[2]` to `r s_I$Nevent_max[2]` (90% power).
+
+```{r scenario-I-figure, fig.width = 8, fig.height = 5}
+# Histograms of the statistic; curves: N(0, 1) at the boundary and, N(mu, 1) under the alternative, with the planned mean at the average required events.
+distribution_data <- function(stat, mu, truth) {
+  do.call(rbind, lapply(seq_along(stat), function(r) {
+    x <- stat[[r]]
+    xgrid <- seq(min(x), max(x), length.out = length(x))
+    data.frame(name = sprintf("Power = %.1f", s_I$power[r]), truth = truth,
+               value = x, xgrid = xgrid, dens = dnorm(xgrid, mean = mu[r]))
+  }))
+}
+reps <- res_I$replicates
+dist_I <- rbind(
+  distribution_data(lapply(reps, function(x) x[, "T_null"]), c(0, 0), "null"),
+  distribution_data(lapply(reps, function(x) x[, "T_alt"]), res_I$planned_mean, "alt"))
+dist_I$truth <- factor(dist_I$truth, levels = c("null", "alt"))
+fig_I <- ggplot(dist_I) +
+  geom_histogram(aes(x = value, y = after_stat(density)), alpha = 0.35,
+                 color = "black", linewidth = 0.15, bins = 60) +
+  geom_line(aes(x = xgrid, y = dens), linewidth = 0.35) +
+  geom_vline(xintercept = qnorm(alpha), linetype = "dashed", linewidth = 0.25) +
+  facet_grid(truth ~ name) +
+  theme_bw() +
+  xlim(c(-10, 10)) +
+  xlab("Test statistics")
+print(fig_I)
+ggsave("figures/scenario_I_distribution.png", fig_I, width = 8, height = 5,
+       dpi = 300, bg = "white")
+ggsave("figures/scenario_I_distribution.tiff", fig_I, width = 8, height = 5,
+       dpi = 800, compression = "lzw", bg = "white")
+```
+
+# Scenario II (Section 3.2)
+
+Highly efficacious active control: $\lambda_P/\lambda_A = 10$ and $\delta^* = 0$; otherwise as in Scenario I.
+
+```{r scenario-II}
+res_II <- run_or_load("scenario_II", run_scenario_II)
+s_II <- res_II$summary
+knitr::kable(results_table(s_II), align = "c")
+```
+
+Average enrollment: `r fixed(s_II$Nenroll[1], 1)` (80% power) and `r fixed(s_II$Nenroll[2], 1)` (90% power). Boundary replicates with no arm-A event, where the statistic is set to 0: `r fixed(100 * s_II$null_no_A_event[1], 1)` percent (80% power) and `r fixed(100 * s_II$null_no_A_event[2], 1)` percent (90% power).
+
+# Scenario III (Section 3.3)
+
+Waning efficacy of the active control: $\lambda_P/\lambda_A(t)$ decreases from $1/(1 - 0.65)$ at entry to $1/(1 - 0.45)$ at $\tau = 2$. Three designs use the constant-hazard formula with the arm-A hazard at the start of follow-up, averaged over $[0, \tau]$, or at $\tau$, and are analyzed with $\hat T_C(\tau)$; the fully time-varying design is analyzed with $\hat T_{TV}(\tau)$.
+
+```{r scenario-III}
+res_III <- run_or_load("scenario_III", run_scenario_III)
+s_III <- res_III$summary
+s_III <- s_III[order(s_III$power), ]
+tab_III <- results_table(s_III)
+knitr::kable(data.frame(
+  tab_III[1], Design = s_III$design_case,
+  "lambda_A design" = ifelse(is.na(s_III$lambda_A_design), "---",
+                             fixed(s_III$lambda_A_design, 4)),
+  tab_III[-1], check.names = FALSE, row.names = NULL),
+  align = c("c", "l", rep("c", 8)))
+```
+
+# Violation of the consistency assumption (Section 3.4)
+
+External placebo estimate based on rate $\lambda_{P,\mathrm{ext}} = 0.03$; target placebo rate $\lambda_{P,\mathrm{ext}}/\kappa_{\mathrm{true}}$ with the Scenario I hazard ratios.
+Design and bias-adjusted test use $\kappa = 1.5$.
+
+```{r kappa-figure, fig.width = 11, fig.height = 5.3}
+res_kappa <- run_or_load("kappa", run_kappa)
+s_k <- res_kappa$summary
+mean_design_k <- aggregate(cbind(Nevent, Nenroll) ~ power, data = s_k, FUN = mean)
+
+plot_k <- s_k
+plot_k$design <- factor(plot_k$power, levels = c(0.8, 0.9))
+marks <- c(1, 1.5, 2, 2.5, 3)
+points_k <- plot_k[round(plot_k$kappa_true, 8) %in% marks, ]
+targets_k <- data.frame(power = c(0.8, 0.9),
+                        design = factor(c(0.8, 0.9), levels = c(0.8, 0.9)))
+labels_k <- setNames(sprintf("Power = %.1f\n(mean Nevents = %.1f)",
+                             mean_design_k$power, mean_design_k$Nevent),
+                     as.character(mean_design_k$power))
+common_k <- list(
+  geom_line(linewidth = 0.8),
+  scale_color_manual(values = c("0.8" = "#F8766D", "0.9" = "#00BFC4"),
+                     name = "Design", labels = labels_k),
+  scale_x_continuous(
+    name = expression(True~kappa), breaks = marks,
+    sec.axis = sec_axis(~ res_kappa$lambda_P_ext / .,
+                        name = expression(True~lambda[P]),
+                        breaks = c(0.03, 0.015, 0.01),
+                        labels = function(z) sprintf("%.3f", z))),
+  theme_bw(base_size = 16),
+  theme(legend.title = element_text(size = 16),
+        legend.text = element_text(size = 13),
+        legend.key.height = grid::unit(1.2, "cm")))
+p_power <- ggplot(plot_k, aes(x = kappa_true, y = emp_power, color = design)) +
+  common_k +
+  geom_point(data = points_k, shape = 17, size = 3.5) +
+  geom_hline(data = targets_k, aes(yintercept = power, color = design),
+             linetype = "dashed", show.legend = FALSE) +
+  coord_cartesian(ylim = c(0, 1)) + ylab("Empirical Power")
+p_type1 <- ggplot(plot_k, aes(x = kappa_true, y = type1, color = design)) +
+  common_k +
+  geom_point(data = points_k, shape = 17, size = 3.5) +
+  geom_hline(yintercept = alpha, linetype = "dashed") +
+  ylab("Empirical Type I Error")
+legend_grob <- ggplotGrob(p_power)
+legend_k <- legend_grob$grobs[[which(
+  legend_grob$layout$name %in% c("guide-box-right", "guide-box"))[1]]]
+fig_k <- gridExtra::arrangeGrob(
+  ggplotGrob(p_power + theme(legend.position = "none")),
+  ggplotGrob(p_type1 + theme(legend.position = "none")),
+  legend_k, nrow = 1, widths = c(1, 1, 0.65))
+grid::grid.newpage()
+grid::grid.draw(fig_k)
+ggsave("figures/kappa_sensitivity.png", fig_k, width = 11, height = 5.3,
+       dpi = 300, bg = "white")
+ggsave("figures/kappa_sensitivity.tiff", fig_k, width = 11, height = 5.3,
+       dpi = 800, compression = "lzw", bg = "white")
+```
+
+# Randomization ratio (Section 3.5)
+
+Scenario I with $p_A = 0.2, 0.3, \ldots, 0.8$; the required number of events and the enrollment size are calculated for each $p_A$. The $p_A = 0.5$ results are those of Scenario I.
+
+```{r allocation-figure, fig.width = 12, fig.height = 4}
+res_alloc <- run_or_load("allocation", run_allocation)
+sc_I <- res_I$scenario
+s_a <- rbind(res_alloc$summary, data.frame(p_A = 0.5, s_I))
+s_a <- s_a[order(s_a$power, s_a$p_A), ]
+p_A_opt <- accf_optimal_pA(sc_I$gamma, sc_I$lambda_P, sc_I$lambda_A)
+
+metrics <- c(Nevent = "(i) Nevents", null_PY = "(ii) null_PY",
+             alt_PY = "(iii) alt_PY")
+long_a <- do.call(rbind, lapply(names(metrics), function(v) {
+  data.frame(p_A = s_a$p_A, power = s_a$power, value = s_a[[v]],
+             metric = metrics[[v]])
+}))
+long_a$metric <- factor(long_a$metric, levels = metrics)
+long_a$power <- factor(long_a$power, levels = c(0.8, 0.9))
+fig_a <- ggplot(long_a, aes(x = p_A, y = value, color = power,
+                            linetype = power, shape = power, group = power)) +
+  geom_line(linewidth = 0.6) +
+  geom_point(size = 2) +
+  facet_wrap(~ metric, nrow = 1, scales = "free_y") +
+  scale_x_continuous(breaks = seq(0.2, 0.8, by = 0.1)) +
+  labs(x = expression(p[A]), y = NULL, color = "Design power",
+       linetype = "Design power", shape = "Design power") +
+  theme_bw() +
+  theme(legend.position = "bottom")
+print(fig_a)
+ggsave("figures/randomization_ratio.png", fig_a, width = 12, height = 4,
+       dpi = 300, bg = "white")
+ggsave("figures/randomization_ratio.tiff", fig_a, width = 12, height = 4,
+       dpi = 800, compression = "lzw", bg = "white")
+```
+
+Optimal randomization ratio under constant hazards: $p_A^{\mathrm{opt}} =$ `r fixed(p_A_opt, 3)`.
+
+# Session information
+
+```{r session-info}
+sessionInfo()
+```
